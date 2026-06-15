@@ -317,12 +317,14 @@
     <div class="card">
       <h2>ℹ️ 정보</h2>
       <div class="set-row"><div class="desc"><div class="st">총 거래 수</div></div><strong id="infoCount">0건</strong></div>
-      <div class="set-row"><div class="desc"><div class="st">저장 방식</div><div class="sd">이 브라우저에 자동 저장 (localStorage)</div></div></div>
+      <div class="set-row"><div class="desc"><div class="st">저장 방식</div><div class="sd">Supabase 클라우드에 저장 (어느 기기에서나 동일한 데이터)</div></div></div>
     </div>
   </section>
 </main>
 
 <button class="fab" onclick="openModal()" title="새 내역 추가">+</button>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 
 <!-- 입력/수정 모달 -->
 <div class="overlay" id="overlay" onclick="if(event.target===this)closeModal()">
@@ -355,6 +357,11 @@
 </div>
 
 <script>
+  /* ===== Supabase 연결 ===== */
+  const SUPABASE_URL = "https://qxvprugitbswyvcnetni.supabase.co";
+  const SUPABASE_KEY = "sb_publishable_V5GVD5xevD4aTRVfT9msTQ_da7Ct3bG";
+  const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
   /* ===== 카테고리 정의 ===== */
   const CATS = {
     expense: [
@@ -379,17 +386,34 @@
     ]
   };
 
-  /* ===== 상태 ===== */
-  let items = JSON.parse(localStorage.getItem("gaebu_items") || "[]");
-  let budgets = JSON.parse(localStorage.getItem("gaebu_budgets") || "{}");
+  /* ===== 상태 (Supabase에서 로드해 메모리에 캐시) ===== */
+  let items = [];
+  let budgets = {};
   let curTab = "dashboard";
   let formType = "expense";
   let editingId = null;
   let selectedMonth = "";
 
+  /* ===== Supabase 데이터 로드 ===== */
+  async function loadItems() {
+    const { data, error } = await sb.from("transactions")
+      .select("*")
+      .order("date", { ascending: false })
+      .order("id", { ascending: false });
+    if (error) { console.error(error); alert("내역 불러오기 실패: " + error.message); return; }
+    items = data.map(r => ({
+      id: r.id, type: r.type, date: r.date, category: r.category,
+      method: r.method, desc: r.description, amount: Number(r.amount)
+    }));
+  }
+  async function loadBudgets() {
+    const { data, error } = await sb.from("budgets").select("*");
+    if (error) { console.error(error); alert("예산 불러오기 실패: " + error.message); return; }
+    budgets = {};
+    data.forEach(r => { budgets[r.category] = Number(r.amount); });
+  }
+
   /* ===== 유틸 ===== */
-  function saveItems() { localStorage.setItem("gaebu_items", JSON.stringify(items)); }
-  function saveBudgetStore() { localStorage.setItem("gaebu_budgets", JSON.stringify(budgets)); }
   function won(n) { return Math.round(n).toLocaleString("ko-KR") + "원"; }
   function comma(n) { return n.toLocaleString("ko-KR"); }
   function catOf(type, name) { return CATS[type].find(c => c.n === name) || {n:name, i:"📦", c:"#8a93a2"}; }
@@ -567,12 +591,22 @@
         </div>
       </div>`).join("");
   }
-  function saveBudgets() {
+  async function saveBudgets() {
+    const toUpsert = [], toDelete = [];
     CATS.expense.forEach(c => {
       const v = parseInt(document.getElementById("bud_"+c.n).value.replace(/[^0-9]/g,""), 10);
-      if (v > 0) budgets[c.n] = v; else delete budgets[c.n];
+      if (v > 0) toUpsert.push({ category: c.n, amount: v });
+      else toDelete.push(c.n);
     });
-    saveBudgetStore();
+    if (toUpsert.length) {
+      const { error } = await sb.from("budgets").upsert(toUpsert, { onConflict: "category" });
+      if (error) { alert("예산 저장 실패: " + error.message); return; }
+    }
+    if (toDelete.length) {
+      const { error } = await sb.from("budgets").delete().in("category", toDelete);
+      if (error) { alert("예산 저장 실패: " + error.message); return; }
+    }
+    await loadBudgets();
     alert("예산이 저장되었습니다.");
     renderBudget();
   }
@@ -663,7 +697,7 @@
     document.getElementById("overlay").classList.add("open");
   }
 
-  function submitForm() {
+  async function submitForm() {
     const date = document.getElementById("f_date").value;
     const category = document.getElementById("f_category").value;
     const method = document.getElementById("f_method").value;
@@ -672,21 +706,27 @@
     if (!date) { alert("날짜를 선택하세요."); return; }
     if (!amount || amount <= 0) { alert("금액을 올바르게 입력하세요."); return; }
 
+    const payload = { type: formType, date, category, method, description: desc||category, amount };
     if (editingId) {
+      const { error } = await sb.from("transactions").update(payload).eq("id", editingId);
+      if (error) { alert("수정 실패: " + error.message); return; }
       const it = items.find(x => x.id === editingId);
       Object.assign(it, { type: formType, date, category, method, desc: desc||category, amount });
     } else {
-      items.push({ id: Date.now(), type: formType, date, category, method, desc: desc||category, amount });
+      const { data, error } = await sb.from("transactions").insert(payload).select().single();
+      if (error) { alert("추가 실패: " + error.message); return; }
+      items.push({ id: data.id, type: data.type, date: data.date, category: data.category,
+        method: data.method, desc: data.description, amount: Number(data.amount) });
     }
-    saveItems();
     closeModal();
     renderAll();
   }
 
-  function delItem(id) {
+  async function delItem(id) {
     if (!confirm("이 내역을 삭제할까요?")) return;
+    const { error } = await sb.from("transactions").delete().eq("id", id);
+    if (error) { alert("삭제 실패: " + error.message); return; }
     items = items.filter(it => it.id !== id);
-    saveItems();
     renderAll();
   }
 
@@ -712,14 +752,29 @@
     const file = input.files[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = e => {
+    reader.onload = async e => {
       try {
         const data = JSON.parse(e.target.result);
         if (!Array.isArray(data.items)) throw new Error("형식 오류");
-        if (!confirm(`현재 데이터를 백업본으로 교체할까요?\n(내역 ${data.items.length}건)`)) return;
-        items = data.items;
-        budgets = data.budgets || {};
-        saveItems(); saveBudgetStore();
+        if (!confirm(`현재 데이터를 백업본으로 교체할까요?\n(내역 ${data.items.length}건)`)) { input.value = ""; return; }
+        // 기존 데이터 전체 삭제 후 삽입
+        await sb.from("transactions").delete().gt("id", 0);
+        await sb.from("budgets").delete().gt("id", 0);
+        const rows = data.items.map(it => ({
+          type: it.type, date: it.date, category: it.category,
+          method: it.method || null, description: it.desc || it.category, amount: it.amount
+        }));
+        if (rows.length) {
+          const { error } = await sb.from("transactions").insert(rows);
+          if (error) throw error;
+        }
+        const budRows = Object.entries(data.budgets || {})
+          .filter(([, v]) => v > 0).map(([category, amount]) => ({ category, amount }));
+        if (budRows.length) {
+          const { error } = await sb.from("budgets").insert(budRows);
+          if (error) throw error;
+        }
+        await loadItems(); await loadBudgets();
         renderAll();
         alert("복원이 완료되었습니다.");
       } catch (err) { alert("파일을 읽을 수 없습니다: " + err.message); }
@@ -727,19 +782,22 @@
     };
     reader.readAsText(file);
   }
-  function resetAll() {
+  async function resetAll() {
     if (!confirm("정말 모든 데이터를 삭제할까요? 되돌릴 수 없습니다.")) return;
+    const r1 = await sb.from("transactions").delete().gt("id", 0);
+    const r2 = await sb.from("budgets").delete().gt("id", 0);
+    if (r1.error || r2.error) { alert("삭제 실패: " + (r1.error || r2.error).message); return; }
     items = []; budgets = {};
-    saveItems(); saveBudgetStore();
     renderAll();
   }
 
   /* ===== 초기화 ===== */
-  (function init() {
+  (async function init() {
     const t = new Date();
     selectedMonth = monthKey(t);
     document.getElementById("monthPick").value = selectedMonth;
     fillFormCats();
+    await Promise.all([loadItems(), loadBudgets()]);
     renderAll();
   })();
 </script>
